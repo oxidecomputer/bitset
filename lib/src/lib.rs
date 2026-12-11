@@ -133,6 +133,17 @@ where
         self.0[pos] &= mask;
     }
 
+    fn truncate<const FBITS: usize>(&self) -> BitSet<FBITS>
+    where
+        [(); ((FBITS - 1) >> 3) + 1]:,
+    {
+        let mut result = BitSet::<FBITS>::ZERO;
+        let len = result.0.len();
+        result.0.copy_from_slice(&self.0[..len]);
+        result.mask();
+        result
+    }
+
     pub fn get_field<const FBITS: usize, const OFFSET: usize>(
         &self,
     ) -> BitSet<FBITS>
@@ -140,14 +151,17 @@ where
         [(); ((FBITS - 1) >> 3) + 1]:,
         [(); BITS - FBITS]:,
         [(); BITS - (OFFSET + FBITS)]:,
+        [(); (OFFSET % 8) + FBITS]:,
+        [(); (((OFFSET % 8) + FBITS - 1) >> 3) + 1]:,
     {
         assert!(FBITS <= BITS);
-        let sub =
-            &self.0[(OFFSET >> 3)..(OFFSET >> 3) + (((FBITS - 1) >> 3) + 1)];
-        let mut result = BitSet::<FBITS>(sub.try_into().unwrap());
+        let sub = &self.0[(OFFSET >> 3)..((OFFSET + FBITS - 1) >> 3) + 1];
+        let mut result =
+            BitSet::<{ (OFFSET % 8) + FBITS }>(sub.try_into().unwrap());
         result = result.shr(OFFSET % 8);
         result.mask();
-        result
+        let final_bitset: BitSet<FBITS> = result.truncate::<FBITS>();
+        final_bitset
     }
 
     pub fn extend_right<const XBITS: usize>(&self) -> BitSet<{ BITS + XBITS }>
@@ -685,6 +699,70 @@ mod test {
             u64::from(z),
             expected,
         );
+    }
+
+    /// A field's bits as a `u64`, whatever its width, so every test can
+    /// compare against plain integer shifting.
+    fn field_u64<const N: usize>(b: &BitSet<N>) -> u64
+    where
+        [(); ((N - 1) >> 3) + 1]:,
+    {
+        let mut bytes = [0u8; 8];
+        bytes[..b.0.len()].copy_from_slice(&b.0);
+        u64::from_le_bytes(bytes)
+    }
+
+    /// What `get_field::<f, o>()` should return for a word holding `v`.
+    fn expected_field(v: u64, f: usize, o: usize) -> u64 {
+        let mask = if f == 64 { u64::MAX } else { (1u64 << f) - 1 };
+        (v >> o) & mask
+    }
+
+    /// Fields that cross a byte boundary without filling the bytes they
+    /// touch. Each one needs one more source byte than `ceil(FBITS / 8)`.
+    #[test]
+    fn test_get_field_crossing_a_byte() {
+        // The smallest case: one bit either side of the byte 0/1 boundary.
+        let w = BitSet::<16>::from(0b1_1000_0000u16);
+        assert_eq!(field_u64(&w.get_field::<2, 7>()), 0b11);
+
+        // EthDebugStatus.port1_cdrphdone, b4 @ 22. Bit 26 is set as well,
+        // so a missing mask would show up as 0b1_1111.
+        let w = BitSet::<64>::from((0b1111u64 << 22) | (1 << 26));
+        assert_eq!(field_u64(&w.get_field::<4, 22>()), 0b1111);
+
+        // dcmac stat_rx_vl_number_1, b5 @ 5.
+        let w = BitSet::<32>::from(0b10101u32 << 5);
+        assert_eq!(field_u64(&w.get_field::<5, 5>()), 0b10101);
+
+        // A whole byte's worth of bits, shifted half a byte.
+        let w = BitSet::<16>::from(0xab0u16);
+        assert_eq!(field_u64(&w.get_field::<8, 4>()), 0xab);
+
+        // dcmac stat_rx_fec_delay_1, b15 @ 15: two output bytes, three source
+        // bytes.
+        let w = BitSet::<32>::from(0x5a5au32 << 15);
+        assert_eq!(field_u64(&w.get_field::<15, 15>()), 0x5a5a & 0x7fff);
+    }
+
+    /// Every width from 1 to 16 at every offset from 0 to 48, against
+    /// shifting a `u64`. Two patterns, so a bit that is always read as 0
+    /// or always as 1 can't pass by luck.
+    #[test]
+    fn test_get_field_sweep() {
+        for v in [0xdead_beef_f00d_cafeu64, 0x5555_5555_5555_5555u64] {
+            let w = BitSet::<64>::from(v);
+            seq_macro::seq!(F in 1..=16 {
+                seq_macro::seq!(O in 0..=48 {
+                    assert_eq!(
+                        field_u64(&w.get_field::<F, O>()),
+                        expected_field(v, F, O),
+                        "get_field::<{}, {}>() of {:#018x}",
+                        F, O, v,
+                    );
+                });
+            });
+        }
     }
 
     #[test]
