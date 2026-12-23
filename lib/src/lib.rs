@@ -142,10 +142,10 @@ where
         [(); BITS - (OFFSET + FBITS)]:,
     {
         assert!(FBITS <= BITS);
-        let sub =
-            &self.0[(OFFSET >> 3)..(OFFSET >> 3) + (((FBITS - 1) >> 3) + 1)];
-        let mut result = BitSet::<FBITS>(sub.try_into().unwrap());
-        result = result.shr(OFFSET % 8);
+        let shifted = self.shr(OFFSET);
+        let mut result = BitSet::<FBITS>(
+            shifted.0[..((FBITS - 1) >> 3) + 1].try_into().unwrap(),
+        );
         result.mask();
         result
     }
@@ -685,6 +685,14 @@ mod test {
             u64::from(z),
             expected,
         );
+    }
+
+    #[test]
+    fn test_get_field_byte_cross() {
+        let x = bitset!(64, 0x3_c000_0000);
+        assert_eq!(u8::from(x.get_field::<4, 30>()), 0xf);
+        let y = bitset!(16, 0x0ff0);
+        assert_eq!(u16::from(y.get_field::<8, 4>()), 0xff);
     }
 
     #[test]
